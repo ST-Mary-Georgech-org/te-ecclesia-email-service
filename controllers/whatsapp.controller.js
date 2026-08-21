@@ -8,6 +8,12 @@ import {
 import { callInternalApi } from "../utils/internalApiClient.js";
 
 const sendToMeta = async (to, text) => {
+  if (!to || typeof to !== "string" || !to.trim()) {
+    throw new Error("Recipient 'to' phone number is required and must be a valid non-empty string.");
+  }
+  if (!text || typeof text !== "string" || !text.trim()) {
+    throw new Error("Message 'text' is required and must be a valid non-empty string.");
+  }
   if (!WHATSAPP_ACCESS_TOKEN || !WHATSAPP_BUSINESS_NUMBER) {
     throw new Error("WhatsApp access token or business number is not configured.");
   }
@@ -15,37 +21,50 @@ const sendToMeta = async (to, text) => {
   const url = `https://graph.facebook.com/v25.0/${WHATSAPP_BUSINESS_NUMBER}/messages`;
   const payload = {
     messaging_product: "whatsapp",
-    to: to,
+    to: to.trim(),
     type: "text",
     text: { body: text },
   };
 
-  const response = await fetch(url, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${WHATSAPP_ACCESS_TOKEN}`,
-      "Content-Type": "application/json",
-      Accept: "application/json",
-    },
-    body: JSON.stringify(payload),
-  });
+  try {
+    const response = await fetch(url, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${WHATSAPP_ACCESS_TOKEN}`,
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
+      body: JSON.stringify(payload),
+    });
 
-  if (!response.ok) {
-    const errorText = await response.text();
-    throw new Error(`Meta API error: ${response.status} - ${errorText}`);
+    if (!response.ok) {
+      let errorBody;
+      try {
+        errorBody = await response.json();
+      } catch {
+        errorBody = await response.text();
+      }
+      const errorMsg = typeof errorBody === "object" ? JSON.stringify(errorBody) : errorBody;
+      const error = new Error(`Meta API error: ${response.status} - ${errorMsg}`);
+      error.response = { status: response.status, data: errorBody };
+      throw error;
+    }
+
+    return await response.json();
+  } catch (error) {
+    console.error("Meta API error:", error.response?.data || error.message || error);
+    throw error;
   }
-
-  return response.json();
 };
 
 export const sendWhatsAppMessage = async (req, res, next) => {
   try {
     const { to, text } = req.body ?? {};
-    if (!to || !text) {
-      return res.status(400).json({ code: 400, message: "to and text are required." });
+    if (!to || typeof to !== "string" || !to.trim() || !text || typeof text !== "string" || !text.trim()) {
+      return res.status(400).json({ code: 400, message: "to and text are required non-empty strings." });
     }
 
-    const data = await sendToMeta(to, text);
+    const data = await sendToMeta(to.trim(), text);
     return res.status(200).json({ status: "sent", data });
   } catch (error) {
     return next(error);
@@ -81,7 +100,7 @@ const verifyWebhookSignature = (req) => {
   return crypto.timingSafeEqual(Buffer.from(expectedSignature), Buffer.from(actualSignature));
 };
 
-export const handleWebhook = async (req, res, next) => {
+export const handleWebhook = async (req, res) => {
   try {
     // 1. Verify signature
     if (!verifyWebhookSignature(req)) {
@@ -89,58 +108,70 @@ export const handleWebhook = async (req, res, next) => {
     }
 
     const body = req.body;
-    if (body.object !== "whatsapp_business_account") {
+    if (body?.object !== "whatsapp_business_account") {
       return res.sendStatus(404);
     }
 
-    // 2. Parse payload
-    if (
-      body.entry &&
-      body.entry[0].changes &&
-      body.entry[0].changes[0] &&
-      body.entry[0].changes[0].value.messages &&
-      body.entry[0].changes[0].value.messages[0]
-    ) {
-      const message = body.entry[0].changes[0].value.messages[0];
-      const fromNumber = message.from;
-      
-      let messageBody = "";
-      if (message.type === "text") {
-        messageBody = message.text.body;
-      }
+    // 2. Validate and Filter Incoming Webhooks
+    const value = body.entry?.[0]?.changes?.[0]?.value;
 
-      if (messageBody) {
-        // Check for AUTH_ token
-        const tokenMatch = messageBody.match(/AUTH_[A-Z0-9]{8}/);
-        if (tokenMatch) {
-          const token = tokenMatch[0];
+    if (!value || value.statuses || !value.messages || !Array.isArray(value.messages) || value.messages.length === 0) {
+      return res.status(200).send("EVENT_RECEIVED");
+    }
 
-          // 3. Call Spring internal API to verify token
+    // 3. Safely Extract Sender Phone Number & Message
+    const message = value.messages[0];
+    if (!message) {
+      return res.status(200).send("EVENT_RECEIVED");
+    }
+
+    const fromNumber = message.from || value.contacts?.[0]?.wa_id;
+
+    let messageBody = "";
+    if (message.type === "text" && message.text?.body) {
+      messageBody = message.text.body;
+    } else if (message.text?.body) {
+      messageBody = message.text.body;
+    }
+
+    if (messageBody && typeof messageBody === "string") {
+      // Check for AUTH_ token
+      const tokenMatch = messageBody.match(/AUTH_[A-Z0-9]{8}/);
+      const token = tokenMatch ? tokenMatch[0] : null;
+
+      // 4. Ensure internal API call is ONLY executed if fromNumber and token are valid non-empty strings
+      if (typeof fromNumber === "string" && fromNumber.trim() && typeof token === "string" && token.trim()) {
+        try {
+          const springResponse = await callInternalApi("/api/v1/internal/whatsapp/verify-token", {
+            token: token.trim(),
+            fromNumber: fromNumber.trim(),
+          });
+
+          // 5. Send bilingual response back based on Spring's validation status
+          if (springResponse && springResponse.message) {
+            await sendToMeta(fromNumber.trim(), springResponse.message);
+          }
+        } catch (error) {
+          console.error("Failed to verify token with Spring backend:", error.message || error);
           try {
-            const springResponse = await callInternalApi("/api/v1/internal/whatsapp/verify-token", {
-              token: token,
-              fromNumber: fromNumber,
-            });
-
-            // 4. Send bilingual response back based on Spring's validation status
-            if (springResponse && springResponse.message) {
-              await sendToMeta(fromNumber, springResponse.message);
-            }
-          } catch (error) {
-            console.error("Failed to verify token with Spring backend:", error.message);
-            await sendToMeta(fromNumber, "An error occurred during verification. Please try again later.\nحدث خطأ أثناء التحقق. يرجى المحاولة مرة أخرى لاحقًا.");
+            await sendToMeta(
+              fromNumber.trim(),
+              "An error occurred during verification. Please try again later.\nحدث خطأ أثناء التحقق. يرجى المحاولة مرة أخرى لاحقًا."
+            );
+          } catch (metaError) {
+            console.error("Failed to send error message to Meta:", metaError.response?.data || metaError.message || metaError);
           }
         }
       }
     }
 
     // Respond 200 OK after all processing is done to prevent Vercel from freezing the Lambda function
-    return res.sendStatus(200);
+    return res.status(200).send("EVENT_RECEIVED");
   } catch (error) {
     console.error("Webhook processing error:", error);
     // Even on error, we should return 200 so Meta doesn't infinitely retry unless we want them to
     if (!res.headersSent) {
-      return res.sendStatus(200);
+      return res.status(200).send("EVENT_RECEIVED");
     }
   }
 };
