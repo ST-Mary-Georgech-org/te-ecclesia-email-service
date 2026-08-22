@@ -90,51 +90,63 @@ const sendMetaPayload = async (payload) => {
   }
 };
 
-const sendToMeta = async (to, text) => {
-  if (!to || typeof to !== "string" || !to.trim()) {
-    throw new Error("Recipient 'to' identifier is required and must be a valid non-empty string.");
+const sendToMeta = async (recipientId, text) => {
+  if (!recipientId || typeof recipientId !== "string" || !recipientId.trim()) {
+    throw new Error("Recipient identifier is required and must be a valid non-empty string.");
   }
   if (!text || typeof text !== "string" || !text.trim()) {
     throw new Error("Message 'text' is required and must be a valid non-empty string.");
   }
 
-  return sendMetaPayload({
+  const cleanRecipient = recipientId.trim();
+  const isBsuid = cleanRecipient.includes(".") || /^[A-Z]{2}\./i.test(cleanRecipient);
+
+  const payload = {
     messaging_product: "whatsapp",
     recipient_type: "individual",
-    to: to.trim(),
     type: "text",
     text: { body: text },
-  });
-};
+  };
 
-const requestContactInfoFromMeta = async (to, customText) => {
-  if (!to || typeof to !== "string" || !to.trim()) {
-    throw new Error("Recipient 'to' identifier is required and must be a valid non-empty string.");
+  if (isBsuid) {
+    payload.recipient = cleanRecipient;
+  } else {
+    payload.to = cleanRecipient;
   }
 
-  const text =
-    customText ||
-    "To verify your account, please tap below to share your phone number.\nلإكمال التحقق من حسابك، يرجى الضغط بالأسفل لمشاركة رقم هاتفك.";
+  return sendMetaPayload(payload);
+};
 
-  return sendMetaPayload({
+const sendContactRequestTemplate = async (recipientId) => {
+  const cleanRecipient = recipientId.trim();
+  const isBsuid = cleanRecipient.includes(".") || /^[A-Z]{2}\./i.test(cleanRecipient);
+
+  const payload = {
     messaging_product: "whatsapp",
     recipient_type: "individual",
-    to: to.trim(),
-    type: "interactive",
-    interactive: {
-      type: "button",
-      body: {
-        text: text,
-      },
-      action: {
-        buttons: [
-          {
-            type: "request_contact_info",
-          },
-        ],
+    type: "template",
+    template: {
+      name: "verify_account_contact",
+      language: {
+        code: "ar",
       },
     },
-  });
+  };
+
+  if (isBsuid) {
+    payload.recipient = cleanRecipient;
+  } else {
+    payload.to = cleanRecipient;
+  }
+
+  try {
+    return await sendMetaPayload(payload);
+  } catch (err) {
+    // If language "ar" fails, try with "ar_EG"
+    console.warn("[Meta API] Template 'ar' failed, attempting fallback to 'ar_EG'...", err.message || err);
+    payload.template.language.code = "ar_EG";
+    return await sendMetaPayload(payload);
+  }
 };
 
 export const sendWhatsAppMessage = async (req, res, next) => {
@@ -278,13 +290,26 @@ export const handleWebhook = async (req, res) => {
           console.warn(`[Webhook] Backend pending-token fetch notice for ${userId}:`, fetchError.message || fetchError);
         }
 
+        if (!token) {
+          console.warn(`[Webhook] No pending token found for BSUID ${userId} in Scenario C.`);
+          try {
+            await sendToMeta(
+              contactReplyRecipient,
+              "No pending verification request found. Please send your verification code first.\nلم يتم العثور على كود تحقق معلق. يرجى إرسال كود التحقق أولاً."
+            );
+          } catch (metaErr) {
+            console.error("[Webhook] Failed to send missing pending token notice:", metaErr.response?.data || metaErr.message || metaErr);
+          }
+          return res.status(200).send("EVENT_RECEIVED");
+        }
+
         // Verify token with the shared real phone number on internal backend
-        console.log(`[Webhook] Verifying token with Spring backend: userId=${userId}, fromNumber=${sharedPhoneNumber}, token=${token || "N/A"}`);
+        console.log(`[Webhook] Verifying token with Spring backend: userId=${userId}, fromNumber=${sharedPhoneNumber}, token=${token}`);
         try {
           const springResponse = await callInternalApi("/api/v1/internal/whatsapp/verify-token", {
             userId: userId.trim(),
             fromNumber: sharedPhoneNumber.trim(),
-            ...(token ? { token: token.trim() } : {}),
+            token: token.trim(),
           });
           console.log("[Webhook] Internal backend response:", JSON.stringify(springResponse, null, 2));
 
@@ -296,7 +321,7 @@ export const handleWebhook = async (req, res) => {
           try {
             await sendToMeta(
               contactReplyRecipient,
-              "An error occurred during verification. Please try again later.\nحدث خطأ أثناء التحقق. يرجى المحاولة مرة أخرى لاحقًا."
+              "We are experiencing a temporary technical issue. Please try again shortly.\nحدث خطأ تقني مؤقت أثناء التحقق. يرجى المحاولة مرة أخرى بعد قليل."
             );
           } catch (metaError) {
             console.error("[Webhook] Failed to send error message to Meta:", metaError.response?.data || metaError.message || metaError);
@@ -304,6 +329,16 @@ export const handleWebhook = async (req, res) => {
         }
       } else {
         console.warn("[Webhook] Scenario C: Missing sharedPhoneNumber or userId in contacts payload.");
+        if (contactReplyRecipient) {
+          try {
+            await sendToMeta(
+              contactReplyRecipient,
+              "Could not read shared contact info. Please try again.\nتعذر قراءة بيانات جهة الاتصال. يرجى المحاولة مرة أخرى."
+            );
+          } catch (metaErr) {
+            console.error("[Webhook] Failed to send contact read error message:", metaErr.response?.data || metaErr.message || metaErr);
+          }
+        }
       }
 
       return res.status(200).send("EVENT_RECEIVED");
@@ -358,7 +393,7 @@ export const handleWebhook = async (req, res) => {
             try {
               await sendToMeta(
                 replyRecipient,
-                "An error occurred during verification. Please try again later.\nحدث خطأ أثناء التحقق. يرجى المحاولة مرة أخرى لاحقًا."
+                "We are experiencing a temporary technical issue. Please try again shortly.\nحدث خطأ تقني مؤقت أثناء التحقق. يرجى المحاولة مرة أخرى بعد قليل."
               );
             } catch (metaError) {
               console.error("[Webhook] Failed to send error message to Meta:", metaError.response?.data || metaError.message || metaError);
@@ -370,6 +405,7 @@ export const handleWebhook = async (req, res) => {
         // =======================================================================
         else if (userId) {
           console.log(`[Webhook] Handling Scenario B: Privacy user (BSUID: ${userId}) without phone.`);
+          let persistSuccess = false;
 
           // 1. Persist association between BSUID userId and token to backend API (stateless)
           try {
@@ -379,68 +415,50 @@ export const handleWebhook = async (req, res) => {
               token: token.trim(),
             });
             console.log(`[Webhook] Successfully saved pending token on backend for ${userId}`);
+            persistSuccess = true;
           } catch (persistError) {
             console.error(`[Webhook] Failed to persist pending token to backend for ${userId}:`, persistError.message || persistError);
           }
 
-          // 2. Prompt user to share contact info
-          try {
-            await requestContactInfoFromMeta(userId);
-            console.log("[Webhook] REQUEST_CONTACT_INFO interactive message sent successfully to BSUID:", userId);
-          } catch (reqError) {
-            console.error("[Webhook] Failed to send REQUEST_CONTACT_INFO interactive message:", reqError.response?.data || reqError.message || reqError);
+          if (persistSuccess) {
+            // 2. Prompt user via official WhatsApp template with "Share Contact Info" button
+            try {
+              console.log(`[Webhook] Sending official template "verify_account_contact" to BSUID: ${userId}`);
+              await sendContactRequestTemplate(userId);
+              console.log("[Webhook] Official contact request template sent successfully to BSUID:", userId);
+            } catch (templateError) {
+              console.error("[Webhook] Failed to send contact request template to BSUID:", templateError.response?.data || templateError.message || templateError);
+              try {
+                await sendToMeta(
+                  userId,
+                  "We are experiencing a temporary technical issue. Please try again shortly.\nحدث خطأ تقني مؤقت أثناء إرسال طلب التحقق. يرجى المحاولة مرة أخرى بعد قليل."
+                );
+              } catch (metaErr) {
+                console.error("[Webhook] Failed to send error message to Meta:", metaErr.response?.data || metaErr.message || metaErr);
+              }
+            }
+          } else {
+            try {
+              await sendToMeta(
+                userId,
+                "We are experiencing a temporary technical issue. Please try again shortly.\nحدث خطأ تقني مؤقت أثناء حفظ كود التحقق. يرجى المحاولة مرة أخرى بعد قليل."
+              );
+            } catch (metaErr) {
+              console.error("[Webhook] Failed to send error message to Meta:", metaErr.response?.data || metaErr.message || metaErr);
+            }
           }
         } else {
           console.warn("[Webhook] Neither phone number nor BSUID userId was found.");
         }
       } else {
-        // Check if message contains a typed phone number (Worldwide/Egyptian Fallback)
-        const normalizedPhone = extractAndNormalizePhoneNumber(messageBody);
-
-        if (normalizedPhone && userId) {
-          console.log(`[Webhook] Detected typed international/local phone number: "${normalizedPhone}" from BSUID: ${userId}`);
-
-          let pendingToken = null;
-          try {
-            const pendingData = await callInternalApi("/api/v1/internal/whatsapp/pending-token", {
-              userId: userId.trim(),
-              action: "get",
-            });
-            pendingToken = pendingData?.token;
-            console.log(`[Webhook] Retrieved pending token for ${userId}:`, pendingToken);
-          } catch (fetchErr) {
-            console.warn(`[Webhook] Could not fetch pending token for ${userId}:`, fetchErr.message || fetchErr);
-          }
-
-          if (pendingToken) {
-            console.log(`[Webhook] Verifying pending token "${pendingToken}" with typed phone "${normalizedPhone}"...`);
-            try {
-              const springResponse = await callInternalApi("/api/v1/internal/whatsapp/verify-token", {
-                userId: userId.trim(),
-                fromNumber: normalizedPhone.trim(),
-                token: pendingToken.trim(),
-              });
-              console.log("[Webhook] Internal backend response:", JSON.stringify(springResponse, null, 2));
-
-              if (springResponse && springResponse.message) {
-                await sendToMeta(normalizedPhone, springResponse.message);
-              }
-            } catch (error) {
-              console.error("[Webhook] Failed to verify token with Spring backend:", error.message || error);
-              try {
-                await sendToMeta(
-                  normalizedPhone,
-                  "An error occurred during verification. Please try again later.\nحدث خطأ أثناء التحقق. يرجى المحاولة مرة أخرى لاحقًا."
-                );
-              } catch (metaError) {
-                console.error("[Webhook] Failed to send error message to Meta:", metaError.response?.data || metaError.message || metaError);
-              }
-            }
-          } else {
-            console.log(`[Webhook] Typed phone number "${normalizedPhone}" received but no active pending token found for BSUID ${userId}.`);
-          }
-        } else {
-          console.log("[Webhook] Message contains no AUTH_ token and is not a recognized phone number.");
+        console.log("[Webhook] Message contains no valid AUTH_ token. Replying with format error.");
+        try {
+          await sendToMeta(
+            replyRecipient,
+            "Invalid verification code. Please make sure to send the correct verification code starting with AUTH_ (e.g. AUTH_XXXXXXXX).\nكود التحقق غير صحيح. يرجى التأكد من إرسال كود التحقق الصحيح الذي يبدأ بـ AUTH_ (مثال: AUTH_XXXXXXXX)."
+          );
+        } catch (metaErr) {
+          console.error("[Webhook] Failed to send invalid code error message:", metaErr.response?.data || metaErr.message || metaErr);
         }
       }
     } else {
