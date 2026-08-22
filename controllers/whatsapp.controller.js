@@ -7,6 +7,47 @@ import {
 } from "../config/env.js";
 import { callInternalApi } from "../utils/internalApiClient.js";
 
+/**
+ * Universal phone number normalizer supporting Egyptian and International E.164 numbers.
+ * Examples:
+ * - "010118295474" -> "2010118295474"
+ * - "+2010118295474" -> "2010118295474"
+ * - "+1 415 555 2671" -> "14155552671"
+ * - "+966 50 123 4567" -> "966501234567"
+ * - "00971501234567" -> "971501234567"
+ */
+const extractAndNormalizePhoneNumber = (text) => {
+  if (!text || typeof text !== "string") return null;
+
+  // Replace leading international 00 with + and clean spaces, hyphens, and parenthesis
+  const cleaned = text.trim().replace(/^00/, "+");
+
+  // 1. Direct Egyptian local format: 010..., 011..., 012..., 015... (11 digits starting with 01)
+  const egLocalMatch = cleaned.match(/(?:^|[^\d])(01[0125][0-9]{8})(?:[^\d]|$)/);
+  if (egLocalMatch) {
+    return `20${egLocalMatch[1].slice(1)}`; // Replace leading 0 with 20 -> 201xxxxxxxxx
+  }
+
+  // 2. International format with explicit '+' (e.g. +14155552671, +966501234567, +447911123456)
+  const intlWithPlusMatch = cleaned.match(/(?:^|[^\d])\+([1-9][0-9]{6,14})(?:[^\d]|$)/);
+  if (intlWithPlusMatch) {
+    return intlWithPlusMatch[1]; // Digits without '+'
+  }
+
+  // 3. Digits string (7 to 15 digits according to ITU-T E.164 standard)
+  const digitsOnly = cleaned.replace(/[^\d]/g, "");
+  if (digitsOnly.length >= 7 && digitsOnly.length <= 15) {
+    if (digitsOnly.length === 11 && digitsOnly.startsWith("01")) {
+      return `20${digitsOnly.slice(1)}`;
+    }
+    if (!digitsOnly.startsWith("0")) {
+      return digitsOnly;
+    }
+  }
+
+  return null;
+};
+
 const sendMetaPayload = async (payload) => {
   if (!WHATSAPP_ACCESS_TOKEN || !WHATSAPP_BUSINESS_NUMBER) {
     throw new Error("WhatsApp access token or business number is not configured.");
@@ -81,12 +122,16 @@ const requestContactInfoFromMeta = async (to, customText) => {
     to: to.trim(),
     type: "interactive",
     interactive: {
-      type: "request_contact_info",
+      type: "button",
       body: {
         text: text,
       },
       action: {
-        name: "request_contact_info",
+        buttons: [
+          {
+            type: "request_contact_info",
+          },
+        ],
       },
     },
   });
@@ -211,11 +256,10 @@ export const handleWebhook = async (req, res) => {
     if (message.type === "contacts") {
       console.log("[Webhook] Handling Scenario C: Received contacts message payload");
       const contactObj = message.contacts?.find((c) => c.origin === "contact_request") || message.contacts?.[0];
-      const sharedPhoneNumber =
-        contactObj?.phones?.[0]?.wa_id ||
-        (contactObj?.phones?.[0]?.phone ? contactObj.phones[0].phone.replace(/[^\d]/g, "") : null);
+      const rawContactPhone = contactObj?.phones?.[0]?.wa_id || contactObj?.phones?.[0]?.phone;
+      const sharedPhoneNumber = extractAndNormalizePhoneNumber(rawContactPhone);
 
-      console.log("[Webhook] Extracted shared phone number:", sharedPhoneNumber);
+      console.log("[Webhook] Extracted shared phone number:", { rawContactPhone, sharedPhoneNumber });
       const contactReplyRecipient = sharedPhoneNumber || directPhone || userId;
 
       if (sharedPhoneNumber && userId) {
@@ -295,12 +339,13 @@ export const handleWebhook = async (req, res) => {
         // =======================================================================
         // SCENARIO A: Standard phone number is available
         // =======================================================================
-        if (directPhone && typeof directPhone === "string" && directPhone.trim()) {
-          console.log(`[Webhook] Handling Scenario A: Standard phone verification with token="${token}", fromNumber="${directPhone.trim()}"`);
+        const normalizedDirectPhone = extractAndNormalizePhoneNumber(directPhone);
+        if (normalizedDirectPhone && typeof normalizedDirectPhone === "string" && normalizedDirectPhone.trim()) {
+          console.log(`[Webhook] Handling Scenario A: Standard phone verification with token="${token}", fromNumber="${normalizedDirectPhone.trim()}"`);
           try {
             const springResponse = await callInternalApi("/api/v1/internal/whatsapp/verify-token", {
               token: token.trim(),
-              fromNumber: directPhone.trim(),
+              fromNumber: normalizedDirectPhone.trim(),
               ...(userId ? { userId: userId.trim() } : {}),
             });
             console.log("[Webhook] Internal backend response:", JSON.stringify(springResponse, null, 2));
@@ -349,7 +394,54 @@ export const handleWebhook = async (req, res) => {
           console.warn("[Webhook] Neither phone number nor BSUID userId was found.");
         }
       } else {
-        console.log("[Webhook] Message contains no AUTH_ token.");
+        // Check if message contains a typed phone number (Worldwide/Egyptian Fallback)
+        const normalizedPhone = extractAndNormalizePhoneNumber(messageBody);
+
+        if (normalizedPhone && userId) {
+          console.log(`[Webhook] Detected typed international/local phone number: "${normalizedPhone}" from BSUID: ${userId}`);
+
+          let pendingToken = null;
+          try {
+            const pendingData = await callInternalApi("/api/v1/internal/whatsapp/pending-token", {
+              userId: userId.trim(),
+              action: "get",
+            });
+            pendingToken = pendingData?.token;
+            console.log(`[Webhook] Retrieved pending token for ${userId}:`, pendingToken);
+          } catch (fetchErr) {
+            console.warn(`[Webhook] Could not fetch pending token for ${userId}:`, fetchErr.message || fetchErr);
+          }
+
+          if (pendingToken) {
+            console.log(`[Webhook] Verifying pending token "${pendingToken}" with typed phone "${normalizedPhone}"...`);
+            try {
+              const springResponse = await callInternalApi("/api/v1/internal/whatsapp/verify-token", {
+                userId: userId.trim(),
+                fromNumber: normalizedPhone.trim(),
+                token: pendingToken.trim(),
+              });
+              console.log("[Webhook] Internal backend response:", JSON.stringify(springResponse, null, 2));
+
+              if (springResponse && springResponse.message) {
+                await sendToMeta(normalizedPhone, springResponse.message);
+              }
+            } catch (error) {
+              console.error("[Webhook] Failed to verify token with Spring backend:", error.message || error);
+              try {
+                await sendToMeta(
+                  normalizedPhone,
+                  "An error occurred during verification. Please try again later.\nحدث خطأ أثناء التحقق. يرجى المحاولة مرة أخرى لاحقًا."
+                );
+              } catch (metaError) {
+                console.error("[Webhook] Failed to send error message to Meta:", metaError.response?.data || metaError.message || metaError);
+              }
+            }
+          } else {
+            console.log(`[Webhook] Typed phone number "${normalizedPhone}" received but no active pending token found for BSUID ${userId}.`);
+          }
+        } else {
+          console.log("[Webhook] Message contains no AUTH_ token and is not a recognized phone number.");
+        }
       }
     } else {
       console.log("[Webhook] Message body is empty or unhandled type.");
