@@ -26,6 +26,8 @@ export const callInternalApi = async (path, payload = {}) => {
   const cleanPath = path.replace(/^\/+/, "");
   const url = `${cleanBaseUrl}/${cleanPath}`;
 
+  console.log(`[InternalApiClient] POST ${url}`, { payload, timestamp });
+
   try {
     const response = await fetch(url, {
       method: "POST",
@@ -39,16 +41,19 @@ export const callInternalApi = async (path, payload = {}) => {
 
     if (!response.ok) {
       const errorText = await response.text();
+      console.error(`[InternalApiClient] API failed with status ${response.status} at ${url}:`, errorText);
       throw new Error(`Internal API call failed: ${response.status} - ${errorText}`);
     }
 
     const text = await response.text();
     if (text) {
-      return JSON.parse(text);
+      const parsed = JSON.parse(text);
+      console.log(`[InternalApiClient] API response from ${url}:`, JSON.stringify(parsed, null, 2));
+      return parsed;
     }
     return null;
   } catch (error) {
-    console.error(`Error calling internal API at ${url}:`, error.message);
+    console.error(`[InternalApiClient] Error calling internal API at ${url}:`, error.message || error);
     throw error;
   }
 };
