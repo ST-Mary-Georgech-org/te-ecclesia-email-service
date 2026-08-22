@@ -7,26 +7,13 @@ import {
 } from "../config/env.js";
 import { callInternalApi } from "../utils/internalApiClient.js";
 
-const sendToMeta = async (to, text) => {
-  if (!to || typeof to !== "string" || !to.trim()) {
-    throw new Error("Recipient 'to' phone number is required and must be a valid non-empty string.");
-  }
-  if (!text || typeof text !== "string" || !text.trim()) {
-    throw new Error("Message 'text' is required and must be a valid non-empty string.");
-  }
+const sendMetaPayload = async (payload) => {
   if (!WHATSAPP_ACCESS_TOKEN || !WHATSAPP_BUSINESS_NUMBER) {
     throw new Error("WhatsApp access token or business number is not configured.");
   }
 
   const url = `https://graph.facebook.com/v25.0/${WHATSAPP_BUSINESS_NUMBER}/messages`;
-  const payload = {
-    messaging_product: "whatsapp",
-    to: to.trim(),
-    type: "text",
-    text: { body: text },
-  };
-
-  console.log(`[Meta API] Sending message to: ${to.trim()}`, JSON.stringify(payload, null, 2));
+  console.log(`[Meta API] POST ${url}:`, JSON.stringify(payload, null, 2));
 
   try {
     const response = await fetch(url, {
@@ -60,6 +47,49 @@ const sendToMeta = async (to, text) => {
     console.error("[Meta API] Request failed:", error.response?.data || error.message || error);
     throw error;
   }
+};
+
+const sendToMeta = async (to, text) => {
+  if (!to || typeof to !== "string" || !to.trim()) {
+    throw new Error("Recipient 'to' identifier is required and must be a valid non-empty string.");
+  }
+  if (!text || typeof text !== "string" || !text.trim()) {
+    throw new Error("Message 'text' is required and must be a valid non-empty string.");
+  }
+
+  return sendMetaPayload({
+    messaging_product: "whatsapp",
+    recipient_type: "individual",
+    to: to.trim(),
+    type: "text",
+    text: { body: text },
+  });
+};
+
+const requestContactInfoFromMeta = async (to, customText) => {
+  if (!to || typeof to !== "string" || !to.trim()) {
+    throw new Error("Recipient 'to' identifier is required and must be a valid non-empty string.");
+  }
+
+  const text =
+    customText ||
+    "To verify your account, please tap below to share your phone number.\nلإكمال التحقق من حسابك، يرجى الضغط بالأسفل لمشاركة رقم هاتفك.";
+
+  return sendMetaPayload({
+    messaging_product: "whatsapp",
+    recipient_type: "individual",
+    to: to.trim(),
+    type: "interactive",
+    interactive: {
+      type: "request_contact_info",
+      body: {
+        text: text,
+      },
+      action: {
+        name: "request_contact_info",
+      },
+    },
+  });
 };
 
 export const sendWhatsAppMessage = async (req, res, next) => {
@@ -101,13 +131,14 @@ const verifyWebhookSignature = (req) => {
     return false;
   }
 
+  if (!req.rawBody) {
+    console.error("[Signature] req.rawBody is missing. Raw buffer is strictly required for HMAC-SHA256 verification in serverless environments.");
+    return false;
+  }
+
   const expectedSignature = signature.replace(/^sha256=/, "");
   const hmac = crypto.createHmac("sha256", WHATSAPP_APP_SECRET);
-  if (req.rawBody) {
-    hmac.update(req.rawBody);
-  } else if (req.body) {
-    hmac.update(JSON.stringify(req.body));
-  }
+  hmac.update(req.rawBody);
   const actualSignature = hmac.digest("hex");
 
   const expectedBuffer = Buffer.from(expectedSignature, "utf8");
@@ -134,7 +165,7 @@ export const handleWebhook = async (req, res) => {
     console.log("Request Body:", JSON.stringify(req.body, null, 2));
     console.log("=====================================================================");
 
-    // 1. Verify signature
+    // 1. Verify signature using rawBody buffer
     if (!verifyWebhookSignature(req)) {
       console.warn("[Webhook] Signature verification failed. Returning 403.");
       return res.sendStatus(403);
@@ -164,13 +195,78 @@ export const handleWebhook = async (req, res) => {
       return res.status(200).send("EVENT_RECEIVED");
     }
 
-    // 3. Safely Extract Sender Phone Number & Message
+    // 3. Extract Sender Identifiers (Phone vs BSUID)
     const message = value.messages[0];
     console.log("[Webhook] Processing incoming message object:", JSON.stringify(message, null, 2));
 
-    const fromNumber = message.from || value.contacts?.[0]?.wa_id;
-    console.log("[Webhook] Extracted sender phone (fromNumber):", fromNumber);
+    const directPhone = message.from || value.contacts?.[0]?.wa_id;
+    const userId = message.from_user_id || value.contacts?.[0]?.user_id;
+    const replyRecipient = userId || directPhone;
 
+    console.log("[Webhook] Extracted identifiers:", { directPhone, userId, replyRecipient });
+
+    // =========================================================================
+    // SCENARIO C: User shared Contact Info (in response to REQUEST_CONTACT_INFO)
+    // =========================================================================
+    if (message.type === "contacts") {
+      console.log("[Webhook] Handling Scenario C: Received contacts message payload");
+      const contactObj = message.contacts?.find((c) => c.origin === "contact_request") || message.contacts?.[0];
+      const sharedPhoneNumber =
+        contactObj?.phones?.[0]?.wa_id ||
+        (contactObj?.phones?.[0]?.phone ? contactObj.phones[0].phone.replace(/[^\d]/g, "") : null);
+
+      console.log("[Webhook] Extracted shared phone number:", sharedPhoneNumber);
+
+      if (sharedPhoneNumber && userId) {
+        let token = null;
+
+        // Retrieve persisted pending token for this BSUID from internal backend
+        try {
+          console.log(`[Webhook] Fetching pending token from backend for BSUID: ${userId}`);
+          const pendingData = await callInternalApi("/api/v1/internal/whatsapp/pending-token", {
+            userId: userId.trim(),
+            action: "get",
+          });
+          token = pendingData?.token;
+          console.log(`[Webhook] Retrieved pending token for BSUID ${userId}:`, token);
+        } catch (fetchError) {
+          console.warn(`[Webhook] Backend pending-token fetch notice for ${userId}:`, fetchError.message || fetchError);
+        }
+
+        // Verify token with the shared real phone number on internal backend
+        console.log(`[Webhook] Verifying token with Spring backend: userId=${userId}, fromNumber=${sharedPhoneNumber}, token=${token || "N/A"}`);
+        try {
+          const springResponse = await callInternalApi("/api/v1/internal/whatsapp/verify-token", {
+            userId: userId.trim(),
+            fromNumber: sharedPhoneNumber.trim(),
+            ...(token ? { token: token.trim() } : {}),
+          });
+          console.log("[Webhook] Internal backend response:", JSON.stringify(springResponse, null, 2));
+
+          if (springResponse && springResponse.message) {
+            await sendToMeta(replyRecipient, springResponse.message);
+          }
+        } catch (error) {
+          console.error("[Webhook] Failed to verify token with Spring backend:", error.message || error);
+          try {
+            await sendToMeta(
+              replyRecipient,
+              "An error occurred during verification. Please try again later.\nحدث خطأ أثناء التحقق. يرجى المحاولة مرة أخرى لاحقًا."
+            );
+          } catch (metaError) {
+            console.error("[Webhook] Failed to send error message to Meta:", metaError.response?.data || metaError.message || metaError);
+          }
+        }
+      } else {
+        console.warn("[Webhook] Scenario C: Missing sharedPhoneNumber or userId in contacts payload.");
+      }
+
+      return res.status(200).send("EVENT_RECEIVED");
+    }
+
+    // =========================================================================
+    // Extract message body for text / interactive / button messages
+    // =========================================================================
     let messageBody = "";
     if (message.type === "text" && message.text?.body) {
       messageBody = message.text.body;
@@ -190,52 +286,78 @@ export const handleWebhook = async (req, res) => {
     console.log(`[Webhook] Extracted messageType: "${message.type}", messageBody: "${messageBody}"`);
 
     if (messageBody && typeof messageBody === "string") {
-      // Check for AUTH_ token (case insensitive matching)
       const tokenMatch = messageBody.match(/AUTH_[A-Z0-9]{8}/i);
       const token = tokenMatch ? tokenMatch[0].toUpperCase() : null;
       console.log("[Webhook] Token search result:", token ? `Found token "${token}"` : "No AUTH_ token pattern matched.");
 
-      // 4. Ensure internal API call is ONLY executed if fromNumber and token are valid non-empty strings
-      if (typeof fromNumber === "string" && fromNumber.trim() && typeof token === "string" && token.trim()) {
-        console.log(`[Webhook] Calling internal backend API with token="${token.trim()}", fromNumber="${fromNumber.trim()}"`);
-        try {
-          const springResponse = await callInternalApi("/api/v1/internal/whatsapp/verify-token", {
-            token: token.trim(),
-            fromNumber: fromNumber.trim(),
-          });
-          console.log("[Webhook] Internal backend response:", JSON.stringify(springResponse, null, 2));
-
-          // 5. Send bilingual response back based on Spring's validation status
-          if (springResponse && springResponse.message) {
-            console.log("[Webhook] Forwarding response message to user via Meta API...");
-            await sendToMeta(fromNumber.trim(), springResponse.message);
-          } else {
-            console.log("[Webhook] Backend response has no message string to send.");
-          }
-        } catch (error) {
-          console.error("[Webhook] Failed to verify token with Spring backend:", error.message || error);
+      if (token) {
+        // =======================================================================
+        // SCENARIO A: Standard phone number is available
+        // =======================================================================
+        if (directPhone && typeof directPhone === "string" && directPhone.trim()) {
+          console.log(`[Webhook] Handling Scenario A: Standard phone verification with token="${token}", fromNumber="${directPhone.trim()}"`);
           try {
-            console.log("[Webhook] Sending error message to user via Meta API...");
-            await sendToMeta(
-              fromNumber.trim(),
-              "An error occurred during verification. Please try again later.\nحدث خطأ أثناء التحقق. يرجى المحاولة مرة أخرى لاحقًا."
-            );
-          } catch (metaError) {
-            console.error("[Webhook] Failed to send error message to Meta:", metaError.response?.data || metaError.message || metaError);
+            const springResponse = await callInternalApi("/api/v1/internal/whatsapp/verify-token", {
+              token: token.trim(),
+              fromNumber: directPhone.trim(),
+              ...(userId ? { userId: userId.trim() } : {}),
+            });
+            console.log("[Webhook] Internal backend response:", JSON.stringify(springResponse, null, 2));
+
+            if (springResponse && springResponse.message) {
+              await sendToMeta(replyRecipient, springResponse.message);
+            }
+          } catch (error) {
+            console.error("[Webhook] Failed to verify token with Spring backend:", error.message || error);
+            try {
+              await sendToMeta(
+                replyRecipient,
+                "An error occurred during verification. Please try again later.\nحدث خطأ أثناء التحقق. يرجى المحاولة مرة أخرى لاحقًا."
+              );
+            } catch (metaError) {
+              console.error("[Webhook] Failed to send error message to Meta:", metaError.response?.data || metaError.message || metaError);
+            }
           }
         }
+        // =======================================================================
+        // SCENARIO B: Privacy/Hidden Number (BSUID user_id only)
+        // =======================================================================
+        else if (userId) {
+          console.log(`[Webhook] Handling Scenario B: Privacy user (BSUID: ${userId}) without phone.`);
+
+          // 1. Persist association between BSUID userId and token to backend API (stateless)
+          try {
+            console.log(`[Webhook] Persisting pending token for BSUID ${userId} to backend...`);
+            await callInternalApi("/api/v1/internal/whatsapp/pending-token", {
+              userId: userId.trim(),
+              token: token.trim(),
+            });
+            console.log(`[Webhook] Successfully saved pending token on backend for ${userId}`);
+          } catch (persistError) {
+            console.error(`[Webhook] Failed to persist pending token to backend for ${userId}:`, persistError.message || persistError);
+          }
+
+          // 2. Prompt user to share contact info
+          try {
+            await requestContactInfoFromMeta(userId);
+            console.log("[Webhook] REQUEST_CONTACT_INFO interactive message sent successfully to BSUID:", userId);
+          } catch (reqError) {
+            console.error("[Webhook] Failed to send REQUEST_CONTACT_INFO interactive message:", reqError.response?.data || reqError.message || reqError);
+          }
+        } else {
+          console.warn("[Webhook] Neither phone number nor BSUID userId was found.");
+        }
       } else {
-        console.log(`[Webhook] Skipped backend call - fromNumber ("${fromNumber}") or token ("${token}") is missing or invalid.`);
+        console.log("[Webhook] Message contains no AUTH_ token.");
       }
     } else {
-      console.log("[Webhook] Message body is empty. Nothing to verify.");
+      console.log("[Webhook] Message body is empty or unhandled type.");
     }
 
     // Respond 200 OK after all processing is done to prevent Vercel from freezing the Lambda function
     return res.status(200).send("EVENT_RECEIVED");
   } catch (error) {
     console.error("[Webhook] Uncaught error during webhook processing:", error);
-    // Even on error, we should return 200 so Meta doesn't infinitely retry unless we want them to
     if (!res.headersSent) {
       return res.status(200).send("EVENT_RECEIVED");
     }
