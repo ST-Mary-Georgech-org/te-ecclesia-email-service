@@ -201,7 +201,7 @@ export const handleWebhook = async (req, res) => {
 
     const directPhone = message.from || value.contacts?.[0]?.wa_id;
     const userId = message.from_user_id || value.contacts?.[0]?.user_id;
-    const replyRecipient = userId || directPhone;
+    const replyRecipient = directPhone || userId;
 
     console.log("[Webhook] Extracted identifiers:", { directPhone, userId, replyRecipient });
 
@@ -216,6 +216,7 @@ export const handleWebhook = async (req, res) => {
         (contactObj?.phones?.[0]?.phone ? contactObj.phones[0].phone.replace(/[^\d]/g, "") : null);
 
       console.log("[Webhook] Extracted shared phone number:", sharedPhoneNumber);
+      const contactReplyRecipient = sharedPhoneNumber || directPhone || userId;
 
       if (sharedPhoneNumber && userId) {
         let token = null;
@@ -244,13 +245,13 @@ export const handleWebhook = async (req, res) => {
           console.log("[Webhook] Internal backend response:", JSON.stringify(springResponse, null, 2));
 
           if (springResponse && springResponse.message) {
-            await sendToMeta(replyRecipient, springResponse.message);
+            await sendToMeta(contactReplyRecipient, springResponse.message);
           }
         } catch (error) {
           console.error("[Webhook] Failed to verify token with Spring backend:", error.message || error);
           try {
             await sendToMeta(
-              replyRecipient,
+              contactReplyRecipient,
               "An error occurred during verification. Please try again later.\nحدث خطأ أثناء التحقق. يرجى المحاولة مرة أخرى لاحقًا."
             );
           } catch (metaError) {
