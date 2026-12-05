@@ -149,6 +149,44 @@ const sendContactRequestTemplate = async (recipientId) => {
   }
 };
 
+const PAYMENT_ISSUE_ERROR_CODE = 131042;
+const FALLBACK_COOLDOWN_MS = 60_000;
+const recentPaymentFallbackRecipients = new Map();
+
+const handleFailedStatuses = async (statuses) => {
+  if (!Array.isArray(statuses)) return;
+
+  const now = Date.now();
+  for (const statusItem of statuses) {
+    if (statusItem?.status !== "failed") continue;
+
+    const hasPaymentIssue = Array.isArray(statusItem.errors)
+      && statusItem.errors.some((err) => err?.code === PAYMENT_ISSUE_ERROR_CODE);
+    if (!hasPaymentIssue) continue;
+
+    const recipient = statusItem.recipient_user_id || statusItem.recipient_id;
+    if (!recipient || typeof recipient !== "string" || !recipient.trim()) continue;
+
+    const cleanRecipient = recipient.trim();
+    const lastSentAt = recentPaymentFallbackRecipients.get(cleanRecipient);
+    if (lastSentAt && now - lastSentAt < FALLBACK_COOLDOWN_MS) {
+      console.warn(`[Webhook] Skipping duplicate 131042 fallback message for ${cleanRecipient}.`);
+      continue;
+    }
+
+    recentPaymentFallbackRecipients.set(cleanRecipient, now);
+    try {
+      await sendToMeta(
+        cleanRecipient,
+        "Automatic verification is currently unavailable. Please contact an admin to review and accept your account.\nالتحقق التلقائي غير متاح حالياً. يرجى التواصل مع الأدمن لمراجعة وقبول حسابك."
+      );
+      console.log(`[Webhook] Sent admin-contact fallback message to ${cleanRecipient} after 131042 failure.`);
+    } catch (metaErr) {
+      console.error("[Webhook] Failed to send 131042 fallback message to Meta:", metaErr.response?.data || metaErr.message || metaErr);
+    }
+  }
+};
+
 export const sendWhatsAppMessage = async (req, res, next) => {
   try {
     const { to, text } = req.body ?? {};
@@ -244,6 +282,7 @@ export const handleWebhook = async (req, res) => {
 
     if (value.statuses) {
       console.log("[Webhook] Received status update event (sent/delivered/read receipt):", JSON.stringify(value.statuses, null, 2));
+      await handleFailedStatuses(value.statuses);
       return res.status(200).send("EVENT_RECEIVED");
     }
 
